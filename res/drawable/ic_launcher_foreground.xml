@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Flat wallet, centred in the adaptive-icon safe zone -->
+    <path android:fillColor="#4285F4"
+        android:pathData="M33,38 h42 a6,6 0 0 1 6,6 v20 a6,6 0 0 1 -6,6 h-42 a6,6 0 0 1 -6,-6 v-20 a6,6 0 0 1 6,-6 z"/>
+    <path android:fillColor="#2864D2"
+        android:pathData="M33,38 h42 a6,6 0 0 1 6,6 v4 h-54 v-4 a6,6 0 0 1 6,-6 z"/>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M70,50 m-6.5,0 a6.5,6.5 0 1,0 13,0 a6.5,6.5 0 1,0 -13,0"/>
+    <!-- ¥ glyph as strokes -->
+    <path android:strokeColor="#4285F4" android:strokeWidth="1.7"
+        android:strokeLineCap="round"
+        android:pathData="M66.6,46.6 L70,50.4 L73.4,46.6 M70,50.4 L70,54.6 M67.2,51.2 L72.8,51.2 M67.2,53.2 L72.8,53.2"/>
+</vector>

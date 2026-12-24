@@ -1,0 +1,7 @@
+*.apk
+*.apk.idsig
+*.keystore
+build/
+tools/
+data.json
+*.xlsx
