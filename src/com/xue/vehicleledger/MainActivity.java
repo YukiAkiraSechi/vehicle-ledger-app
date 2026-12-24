@@ -974,7 +974,7 @@ public class MainActivity extends Activity {
 
     /** Money/number label that never truncates: single line, font
      *  shrinks from maxSp down to minSp until the whole number fits
-     *  its column (e.g. +¥50,170 / ¥831,700 in a 1/3-width cell).
+     *  its column (e.g. +¥12,345 / ¥123,456 in a 1/3-width cell).
      *
      *  This deliberately does NOT use Android AutoSize: with
      *  weight-allocated columns AutoSize measured against the wrong
@@ -3206,6 +3206,7 @@ public class MainActivity extends Activity {
                 balances().put(key, parseMoney(e.getText().toString()));
                 saveLocal(true);
                 refresh();
+                if (currentPage == 1) showPage(1);
                 d.dismiss();
             } catch (Exception ex) { toast("金额格式不正确"); }
         }, null, null, "取消");
@@ -4867,7 +4868,7 @@ public class MainActivity extends Activity {
         if (drawerOpen) closeDrawer(true);
         if (page == 0) {
             if (currentPage == 0 || pageProgress <= 0f) {
-                // Already home (e.g. drawer 我的账本): nothing to pop.
+                // Already home: nothing to pop.
                 currentPage = 0;
                 setDockHidden(false, true);
                 refresh();
@@ -4917,10 +4918,10 @@ public class MainActivity extends Activity {
         topBar.addView(back, lp(dp(52), dp(52)));
         root.addView(topBar);
         root.addView(spacer(18));
-        root.addView(text(page == 1 ? "同步管理" : page == 3 ? "多账本" : "设置",
+        root.addView(text(page == 1 ? "账户与同步" : page == 3 ? "多账本" : "设置",
                 32, true, label()));
         root.addView(spacer(6));
-        root.addView(text(page == 1 ? "账户与 GitHub 私有仓库同步"
+        root.addView(text(page == 1 ? "余额、账户与 GitHub 私有仓库同步"
                         : page == 3 ? "每个账本有独立的车辆与微信 / 支付宝 / 银行卡余额"
                         : "主题色、Excel 导入导出与关于",
                 15, false, secondary()));
@@ -4965,8 +4966,47 @@ public class MainActivity extends Activity {
     }
 
     private void buildSyncPage(LinearLayout root) {
+        // Balances card (merged 账户): tap a row to edit that balance.
+        LinearLayout balCard = pageCard();
+        balCard.addView(text("账户余额 · " + currentLedgerName(), 19, true, label()));
+        balCard.addView(spacer(4));
+        balCard.addView(text("点按任意一行修改余额", 13, false, secondary()));
+        String[][] balRows = {{"微信", "wechat"}, {"支付宝", "alipay"}, {"银行卡", "bank"}};
+        int[] balDots = {Color.rgb(52, 199, 89), Color.rgb(90, 140, 255), Color.rgb(255, 159, 10)};
+        for (int i = 0; i < balRows.length; i++) {
+            final String balLabel = balRows[i][0];
+            final String balKey = balRows[i][1];
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(dp(56));
+            row.setPadding(dp(4), dp(6), dp(4), dp(6));
+            row.setBackground(ripple(rounded(Color.TRANSPARENT, 16)));
+            row.setClickable(true);
+            row.setContentDescription("修改" + balLabel + "余额");
+            row.setOnClickListener(v -> editBalance(balLabel, balKey));
+            pressFeedback(row);
+            View dot = new View(this);
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            dotBg.setColor(balDots[i]);
+            dot.setBackground(dotBg);
+            row.addView(dot, lpMargins(dp(10), dp(10), 0, 0, 12, 0));
+            row.addView(text(balLabel, 16, true, label()));
+            TextView amt = fitNumber(text(money(balances().optDouble(balKey, 0)), 16, true, label()), 16, 11);
+            amt.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams amtLp = lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            amtLp.weight = 1f;
+            row.addView(amt, amtLp);
+            TextView chev = text("›", 22, false, tertiary());
+            chev.setGravity(Gravity.CENTER);
+            row.addView(chev, lpMargins(dp(28), dp(40), 4, 0, 0, 0));
+            balCard.addView(row);
+        }
+        root.addView(balCard);
+
         LinearLayout account = pageCard();
-        account.addView(text("账户", 19, true, label()));
+        account.addView(text("GitHub 账户", 19, true, label()));
         account.addView(spacer(6));
         TextView desc = text("数据保存在私有仓库的 data.json，令牌只存放在本机。", 13, false, secondary());
         desc.setLineSpacing(dp(3), 1f);
@@ -6770,13 +6810,11 @@ public class MainActivity extends Activity {
         // Menu list
         LinearLayout menu = drawerCard();
         menu.setPadding(dp(6), dp(6), dp(6), dp(6));
-        menu.addView(menuRow("▦", "我的账本", accent(), v -> showPage(0)));
         View ledgerRow = menuRow("☰", "多账本 · " + currentLedgerName(),
                 Color.rgb(255, 159, 10), v -> showPage(3));
         drawerLedgerLabel = (TextView) ledgerRow.getTag();
         menu.addView(ledgerRow);
-        menu.addView(menuRow("◉", "账户", Color.rgb(52, 199, 89), v -> showPage(1)));
-        menu.addView(menuRow("⇅", "同步管理", Color.rgb(90, 140, 255), v -> showPage(1)));
+        menu.addView(menuRow("⇅", "账户与同步", Color.rgb(90, 140, 255), v -> showPage(1)));
         menu.addView(menuRow("⚙", "设置 · 关于", Color.rgb(142, 142, 147), v -> showPage(2)));
         content.addView(menu);
 
