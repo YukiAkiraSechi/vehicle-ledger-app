@@ -23,7 +23,13 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.content.res.ColorStateList;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -115,6 +121,27 @@ public class MainActivity extends Activity {
     private TextView theoryProfitView, actualProfitView, diffView, livingHintView;
     private TextView balanceWechat, balanceAlipay, balanceBank, statusView;
     private EditText ownerInput, repoInput, tokenInput;
+    // Auto sync state
+    private boolean autoSyncEnabled = true;
+    private boolean suppressAutoSync = false;
+    private boolean autoSyncInFlight = false;
+    private boolean conflictPromptShowing = false;
+    private int autoSyncRetryStep = 0;
+    private long lastAutoCheckAt = 0;
+    private Runnable autoUploadRunnable;
+    private Runnable autoRetryRunnable;
+    // App lock state
+    private View lockOverlay;
+    private View lockBioPage;
+    private View lockPinPage;
+    private LinearLayout pinDotsBox;
+    private TextView lockHintView;
+    private String pinEntry = "";
+    private int pinAttempts = 0;
+    private long pinLockoutUntil = 0;
+    private long lastBackgroundAt = 0;
+    private boolean lockPendingOnResume = false;
+    private CancellationSignal biometricCancel;
     private SharedPreferences prefs;
     private FrameLayout drawerOverlay;
     private View drawerScrim;
@@ -502,6 +529,14 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshAutoNightMode();
+        maybeShowAppLock();
+        autoSyncOnResume();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        lastBackgroundAt = System.currentTimeMillis();
     }
 
     /** Tablet layout breakpoint: >=600dp window width gets the
@@ -618,8 +653,12 @@ public class MainActivity extends Activity {
                 : (prefs.getBoolean("nightMode", false) ? 1 : 0);
         nightMode = computeNightMode();
         data = loadLocal();
+        autoSyncEnabled = prefs.getBoolean("autoSync", true);
+        lockPendingOnResume = prefs.getBoolean("appLock", false)
+                && !prefs.getString("pinHash", "").isEmpty();
         buildUi();
         refresh();
+        main.postDelayed(this::autoSyncOnResume, 1200);
     }
 
     // ---------- data (unchanged format) ----------
@@ -781,6 +820,10 @@ public class MainActivity extends Activity {
 
     private void saveLocal(boolean touch) {
         dataRevision++;
+        if (!suppressAutoSync) {
+            prefs.edit().putBoolean("pendingSync", true).apply();
+            scheduleAutoUpload();
+        }
         try {
             if (touch) data.put("updatedAt", System.currentTimeMillis());
             try (FileOutputStream out = new FileOutputStream(dataFile())) {
@@ -3819,6 +3862,138 @@ public class MainActivity extends Activity {
         return "GitHub 返回错误 " + code + "：" + body;
     }
 
+
+    // ---------- auto sync ----------
+    private boolean syncConfigured() {
+        if (ownerInput != null) saveSettings();
+        return !prefs.getString("owner", "").trim().isEmpty()
+                && !prefs.getString("repo", "").trim().isEmpty()
+                && !prefs.getString("token", "").trim().isEmpty();
+    }
+
+    private void setSyncStatusQuiet(String s) {
+        main.post(() -> {
+            if (statusView != null) statusView.setText(s);
+            prefs.edit().putString("status", s).apply();
+        });
+    }
+
+    private String syncTimeText() {
+        return new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date());
+    }
+
+    private void markSynced(long updatedAt) {
+        autoSyncRetryStep = 0;
+        prefs.edit().putBoolean("pendingSync", false)
+                .putLong("lastSyncedUpdatedAt", updatedAt)
+                .putLong("lastSyncAt", System.currentTimeMillis()).apply();
+        setSyncStatusQuiet("已同步 " + syncTimeText());
+    }
+
+    private void scheduleAutoUpload() {
+        if (!autoSyncEnabled || prefs == null) return;
+        if (autoUploadRunnable != null) main.removeCallbacks(autoUploadRunnable);
+        autoUploadRunnable = () -> {
+            if (autoSyncEnabled && syncConfigured()
+                    && prefs.getBoolean("pendingSync", false))
+                uploadInternal(false, true);
+        };
+        main.postDelayed(autoUploadRunnable, 3000);
+    }
+
+    private void scheduleAutoRetry() {
+        if (!autoSyncEnabled) return;
+        long[] delays = {30000, 60000, 120000, 300000};
+        long delay = delays[Math.min(autoSyncRetryStep, delays.length - 1)];
+        autoSyncRetryStep++;
+        if (autoRetryRunnable != null) main.removeCallbacks(autoRetryRunnable);
+        autoRetryRunnable = () -> {
+            if (autoSyncEnabled && syncConfigured()
+                    && prefs.getBoolean("pendingSync", false))
+                uploadInternal(false, true);
+        };
+        main.postDelayed(autoRetryRunnable, delay);
+    }
+
+    private void autoSyncOnResume() {
+        if (!autoSyncEnabled || prefs == null || data == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastAutoCheckAt < 45000) return;
+        lastAutoCheckAt = now;
+        if (!syncConfigured()) return;
+        if (prefs.getBoolean("pendingSync", false)) {
+            // Upload path itself checks remote-newer before writing.
+            main.postDelayed(() -> {
+                if (autoSyncEnabled && prefs.getBoolean("pendingSync", false))
+                    uploadInternal(false, true);
+            }, 800);
+        } else {
+            autoCheckRemote();
+        }
+    }
+
+    private void autoCheckRemote() {
+        if (autoSyncInFlight) return;
+        autoSyncInFlight = true;
+        syncExecutor.execute(() -> {
+            try {
+                HttpResult r = http("GET", contentsUrl(), null);
+                if (r.code == 404) {
+                    // No cloud copy yet: create it from local data.
+                    autoSyncInFlight = false;
+                    if (data.optLong("updatedAt", 0) > 0) uploadInternal(false, true);
+                    return;
+                }
+                if (r.code != 200) return;
+                JSONObject resp = new JSONObject(r.body);
+                String b64 = resp.optString("content", "").replace("\n", "").replace("\r", "");
+                final JSONObject remote = normalize(new JSONObject(
+                        new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8)));
+                long remoteAt = remote.optLong("updatedAt", 0);
+                long localAt = data.optLong("updatedAt", 0);
+                long baseline = prefs.getLong("lastSyncedUpdatedAt", 0);
+                if (remoteAt == localAt) {
+                    markSynced(localAt);
+                } else if (remoteAt > localAt) {
+                    if (baseline == 0 && localAt > 0 && totalVehicleCount() > 0) {
+                        // First auto-sync with differing copies: ask, don't guess.
+                        promptSyncConflict(remote);
+                    } else if (!prefs.getBoolean("pendingSync", false)) {
+                        applyRemote(remote);
+                    } else {
+                        promptSyncConflict(remote);
+                    }
+                } else {
+                    // Local newer (e.g. edits from before auto-sync existed).
+                    autoSyncInFlight = false;
+                    uploadInternal(false, true);
+                    return;
+                }
+            } catch (Exception ignored) {
+                // Offline etc.: stay quiet, next resume/change retries.
+            } finally {
+                autoSyncInFlight = false;
+            }
+        });
+    }
+
+    private void promptSyncConflict(final JSONObject remote) {
+        main.post(() -> {
+            if (conflictPromptShowing || isFinishing()) return;
+            conflictPromptShowing = true;
+            TextView msg = text("云端和本机都有更新，自动同步已暂停。请选择保留哪一份，另一份将被覆盖。",
+                    15, false, secondary());
+            msg.setLineSpacing(dp(4), 1f);
+            showGlassDialog("同步冲突", msg, "用云端覆盖本机", accent(),
+                    d -> { d.dismiss(); conflictPromptShowing = false; applyRemote(remote); },
+                    "用本机覆盖云端", d -> { d.dismiss(); conflictPromptShowing = false; uploadInternal(true, true); },
+                    "稍后处理");
+            // If dismissed via 稍后， allow prompting again next check.
+            main.postDelayed(() -> conflictPromptShowing = false, 60000);
+        });
+        setSyncStatusQuiet("同步冲突：等待选择保留哪一份");
+    }
+
     private void download(final boolean force) {
         if (!checkSettings()) return;
         setStatus("⏳ 正在从 GitHub 下载…");
@@ -3852,17 +4027,27 @@ public class MainActivity extends Activity {
 
     private void applyRemote(JSONObject remote) {
         data = remote;
+        suppressAutoSync = true;
         saveLocal(false);
+        suppressAutoSync = false;
+        markSynced(remote.optLong("updatedAt", 0));
         main.post(() -> {
             refresh();
             if (currentPage == 3) showPage(3);
         });
-        setStatus("下载同步成功：" + nowText());
+        setSyncStatusQuiet("已同步 " + syncTimeText());
     }
 
     private void upload(final boolean force) {
         if (!checkSettings()) return;
-        setStatus("⏳ 正在上传到 GitHub…");
+        uploadInternal(force, false);
+    }
+
+    private void uploadInternal(final boolean force, final boolean auto) {
+        if (auto && autoSyncInFlight) { scheduleAutoUpload(); return; }
+        if (auto) autoSyncInFlight = true;
+        if (auto) setSyncStatusQuiet("同步中…");
+        else setStatus("⏳ 正在上传到 GitHub…");
         syncExecutor.execute(() -> {
             try {
                 String sha = null;
@@ -3877,17 +4062,22 @@ public class MainActivity extends Activity {
                         long remoteAt = remote.optLong("updatedAt", 0);
                         long localAt = data.optLong("updatedAt", 0);
                         if (!force && remoteAt > localAt) {
-                            main.post(() -> confirmDialog("云端数据更新",
-                                    "云端数据比本机更新，上传会覆盖云端账目。建议先下载。确定仍要上传吗？",
-                                    "覆盖云端", () -> upload(true)));
-                            setStatus("已暂停上传：云端数据比本机更新。");
+                            if (auto) {
+                                promptSyncConflict(remote);
+                            } else {
+                                main.post(() -> confirmDialog("云端数据更新",
+                                        "云端数据比本机更新，上传会覆盖云端账目。建议先下载。确定仍要上传吗？",
+                                        "覆盖云端", () -> upload(true)));
+                                setStatus("已暂停上传：云端数据比本机更新。");
+                            }
                             return;
                         }
                     } catch (Exception ignored) {
                         // Remote file exists but is not our JSON; sha still lets us replace it.
                     }
                 } else if (get.code != 404) {
-                    setStatus(friendlyError(get.code, get.body));
+                    if (auto) { setSyncStatusQuiet("同步失败，点按重试"); scheduleAutoRetry(); }
+                    else setStatus(friendlyError(get.code, get.body));
                     return;
                 }
                 JSONObject body = new JSONObject();
@@ -3895,14 +4085,31 @@ public class MainActivity extends Activity {
                 body.put("content", Base64.encodeToString(
                         data.toString(2).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
                 if (sha != null && !sha.isEmpty()) body.put("sha", sha);
+                final long uploadedAt = data.optLong("updatedAt", 0);
                 HttpResult put = http("PUT", contentsUrl(), body.toString());
                 if (put.code == 200 || put.code == 201) {
-                    setStatus("上传同步成功：" + nowText());
+                    // Only clear pending if nothing changed during upload.
+                    if (data.optLong("updatedAt", 0) == uploadedAt) {
+                        markSynced(uploadedAt);
+                    } else {
+                        scheduleAutoUpload();
+                    }
+                    if (!auto) setStatus("上传同步成功：" + nowText());
+                } else if (auto) {
+                    setSyncStatusQuiet("同步失败，点按重试");
+                    scheduleAutoRetry();
                 } else {
                     setStatus(friendlyError(put.code, put.body));
                 }
             } catch (Exception e) {
-                setStatus("上传失败：" + e.getMessage() + "。数据已保存在本机，联网后可重试。");
+                if (auto) {
+                    setSyncStatusQuiet("同步失败，点按重试");
+                    scheduleAutoRetry();
+                } else {
+                    setStatus("上传失败：" + e.getMessage() + "。数据已保存在本机，联网后可重试。");
+                }
+            } finally {
+                if (auto) autoSyncInFlight = false;
             }
         });
     }
@@ -3930,7 +4137,8 @@ public class MainActivity extends Activity {
     // ---------- Side drawer ----------
     @Override
     public void onBackPressed() {
-        if (splashOverlay != null) dismissSplash(true);
+        if (lockOverlay != null) { /* locked: ignore back */ }
+        else if (splashOverlay != null) dismissSplash(true);
         else if (drawerOpen) closeDrawer(true);
         else if (currentPage != 0) showPage(0);
         else super.onBackPressed();
@@ -4776,7 +4984,42 @@ public class MainActivity extends Activity {
 
         LinearLayout sync = pageCard();
         sync.addView(text("GitHub 同步", 19, true, label()));
-        sync.addView(spacer(16));
+        sync.addView(spacer(8));
+        // 自动同步 toggle row
+        LinearLayout autoRow = new LinearLayout(this);
+        autoRow.setOrientation(LinearLayout.HORIZONTAL);
+        autoRow.setGravity(Gravity.CENTER_VERTICAL);
+        autoRow.setMinimumHeight(dp(56));
+        LinearLayout autoTitle = new LinearLayout(this);
+        autoTitle.setOrientation(LinearLayout.VERTICAL);
+        autoTitle.addView(text("自动同步", 16, true, label()));
+        autoTitle.addView(text("改完自动上传，打开自动检查云端", 12, false, secondary()));
+        autoRow.addView(autoTitle, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) autoTitle.getLayoutParams()).weight = 1f;
+        final TextView autoToggle = text(autoSyncEnabled ? "开" : "关", 14, true,
+                autoSyncEnabled ? onAccent() : secondary());
+        autoToggle.setGravity(Gravity.CENTER);
+        autoToggle.setBackground(rounded(autoSyncEnabled ? accent()
+                : Color.argb(48, 255, 255, 255), 20));
+        autoToggle.setContentDescription("自动同步开关");
+        autoRow.addView(autoToggle, lp(dp(64), dp(40)));
+        autoRow.setClickable(true);
+        autoRow.setOnClickListener(v -> {
+            saveSettings();
+            autoSyncEnabled = !autoSyncEnabled;
+            prefs.edit().putBoolean("autoSync", autoSyncEnabled).apply();
+            autoToggle.setText(autoSyncEnabled ? "开" : "关");
+            autoToggle.setTextColor(autoSyncEnabled ? onAccent() : secondary());
+            autoToggle.setBackground(rounded(autoSyncEnabled ? accent()
+                    : Color.argb(48, 255, 255, 255), 20));
+            toast(autoSyncEnabled ? "自动同步已开启" : "自动同步已关闭");
+            if (autoSyncEnabled) {
+                lastAutoCheckAt = 0;
+                autoSyncOnResume();
+            }
+        });
+        sync.addView(autoRow);
+        sync.addView(spacer(12));
         Button up = pillButton("上传同步", accent(), onAccent(), v -> upload(false));
         sync.addView(up, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)));
         sync.addView(spacer(10));
@@ -4785,6 +5028,13 @@ public class MainActivity extends Activity {
         sync.addView(spacer(14));
         statusView = text(prefs.getString("status", "尚未同步"), 13, false, secondary());
         statusView.setLineSpacing(dp(3), 1f);
+        statusView.setOnClickListener(v -> {
+            if (syncConfigured()) {
+                lastAutoCheckAt = 0;
+                if (prefs.getBoolean("pendingSync", false)) uploadInternal(false, true);
+                else autoCheckRemote();
+            }
+        });
         sync.addView(statusView);
         root.addView(sync);
     }
@@ -4908,6 +5158,51 @@ public class MainActivity extends Activity {
         nightSegContainer.post(() -> positionNightThumb(nightModeSetting, false));
         root.addView(nightCard);
 
+        // ---- 应用锁 ----
+        LinearLayout lockCard = pageCard();
+        LinearLayout lockRow = new LinearLayout(this);
+        lockRow.setOrientation(LinearLayout.HORIZONTAL);
+        lockRow.setGravity(Gravity.CENTER_VERTICAL);
+        lockRow.setMinimumHeight(dp(56));
+        LinearLayout lockTitle = new LinearLayout(this);
+        lockTitle.setOrientation(LinearLayout.VERTICAL);
+        lockTitle.addView(text("应用锁", 17, true, label()));
+        lockTitle.addView(text("打开或切回时用指纹/面容或 PIN 解锁", 12, false, secondary()));
+        lockRow.addView(lockTitle, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) lockTitle.getLayoutParams()).weight = 1f;
+        boolean lockOn = prefs.getBoolean("appLock", false);
+        final TextView lockToggle = text(lockOn ? "开" : "关", 14, true,
+                lockOn ? onAccent() : secondary());
+        lockToggle.setGravity(Gravity.CENTER);
+        lockToggle.setBackground(rounded(lockOn ? accent()
+                : Color.argb(48, 255, 255, 255), 20));
+        lockToggle.setContentDescription("应用锁开关");
+        lockRow.addView(lockToggle, lp(dp(64), dp(40)));
+        lockRow.setClickable(true);
+        lockRow.setOnClickListener(v -> {
+            if (!prefs.getBoolean("appLock", false)) {
+                promptSetPin(() -> {
+                    prefs.edit().putBoolean("appLock", true).apply();
+                    toast("应用锁已开启");
+                    showPage(2);
+                });
+            } else {
+                promptVerifyPin("关闭应用锁", () -> {
+                    prefs.edit().putBoolean("appLock", false).apply();
+                    toast("应用锁已关闭");
+                    showPage(2);
+                });
+            }
+        });
+        lockCard.addView(lockRow);
+        if (lockOn) {
+            lockCard.addView(hairline());
+            lockCard.addView(menuRow("●", "修改 PIN", accent(), v ->
+                    promptVerifyPin("修改 PIN", () ->
+                            promptSetPin(() -> toast("PIN 已修改")))));
+        }
+        root.addView(lockCard);
+
         LinearLayout excel = pageCard();
         excel.addView(text("Excel 表格", 19, true, label()));
         excel.addView(spacer(6));
@@ -4927,11 +5222,389 @@ public class MainActivity extends Activity {
         LinearLayout aboutCard = pageCard();
         aboutCard.addView(text("关于", 19, true, label()));
         aboutCard.addView(spacer(8));
-        TextView about = text("生意账本 v5.2\n车辆买卖记账 · 数据保存在本机与你的 GitHub 私有仓库。",
+        TextView about = text("生意账本 v5.3\n车辆买卖记账 · 数据保存在本机与你的 GitHub 私有仓库。",
                 14, false, secondary());
         about.setLineSpacing(dp(4), 1f);
         aboutCard.addView(about);
         root.addView(aboutCard);
+    }
+
+
+    // ---------- app lock ----------
+    private String hashPin(String pin, String salt) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((salt + ":" + pin).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) { return ""; }
+    }
+
+    private void storePin(String pin) {
+        byte[] saltBytes = new byte[16];
+        new SecureRandom().nextBytes(saltBytes);
+        StringBuilder sb = new StringBuilder();
+        for (byte b : saltBytes) sb.append(String.format("%02x", b));
+        String salt = sb.toString();
+        prefs.edit().putString("pinSalt", salt)
+                .putString("pinHash", hashPin(pin, salt))
+                .putInt("pinLength", pin.length()).apply();
+    }
+
+    private boolean verifyPin(String pin) {
+        String salt = prefs.getString("pinSalt", "");
+        String expected = prefs.getString("pinHash", "");
+        return !expected.isEmpty() && expected.equals(hashPin(pin, salt));
+    }
+
+    private void maybeShowAppLock() {
+        if (prefs == null || rootFrame == null || lockOverlay != null) return;
+        if (!prefs.getBoolean("appLock", false)) return;
+        if (prefs.getString("pinHash", "").isEmpty()) return;
+        boolean fromBackground = lastBackgroundAt > 0
+                && System.currentTimeMillis() - lastBackgroundAt > 30000;
+        if (!lockPendingOnResume && !fromBackground) return;
+        lockPendingOnResume = false;
+        showAppLock();
+    }
+
+    private boolean biometricAvailable() {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                BiometricManager bm = getSystemService(BiometricManager.class);
+                return bm != null && bm.canAuthenticate(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK)
+                        == BiometricManager.BIOMETRIC_SUCCESS;
+            }
+            return true;
+        } catch (Exception e) { return false; }
+    }
+
+    private void showLockPinPage() {
+        if (lockBioPage != null) lockBioPage.setVisibility(View.GONE);
+        if (lockPinPage != null) {
+            lockPinPage.setVisibility(View.VISIBLE);
+            lockPinPage.setAlpha(0f);
+            lockPinPage.animate().alpha(1f).setDuration(220)
+                    .setInterpolator(EASE_OUT).start();
+        }
+    }
+
+    private void showLockBioPage() {
+        if (lockPinPage != null) lockPinPage.setVisibility(View.GONE);
+        if (lockBioPage != null) {
+            lockBioPage.setVisibility(View.VISIBLE);
+            lockBioPage.setAlpha(0f);
+            lockBioPage.animate().alpha(1f).setDuration(220)
+                    .setInterpolator(EASE_OUT).start();
+        }
+    }
+
+    /** Small padlock glyph (preview14): one continuous shackle flowing
+     *  into the body (no gaps/notches), keyhole cut out in bg color. */
+    private View padlockGlyph(final int color, final int bgColor) {
+        View v = new View(this) {
+            @Override protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                // Design box 200 x 212 units.
+                float unit = Math.min(getWidth() / 200f, getHeight() / 212f);
+                float ox = (getWidth() - 200f * unit) / 2f;
+                float oy = (getHeight() - 212f * unit) / 2f;
+                Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                paint.setColor(color);
+                // Body first: rounded rect x18..182, y102..212, r26.
+                paint.setStyle(Paint.Style.FILL);
+                canvas.drawRoundRect(new RectF(ox + 18 * unit, oy + 102 * unit,
+                        ox + 182 * unit, oy + 212 * unit),
+                        26 * unit, 26 * unit, paint);
+                // Shackle: single stroked path, legs extend well into the
+                // body so it merges with no gap or notch. Centerline
+                // radius 54 about (100,102), thickness 18.
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(18 * unit);
+                paint.setStrokeCap(Paint.Cap.BUTT);
+                android.graphics.Path shackle = new android.graphics.Path();
+                shackle.moveTo(ox + 46 * unit, oy + 132 * unit);
+                shackle.lineTo(ox + 46 * unit, oy + 102 * unit);
+                shackle.arcTo(new RectF(ox + 46 * unit, oy + 48 * unit,
+                        ox + 154 * unit, oy + 156 * unit), 180, 180, false);
+                shackle.lineTo(ox + 154 * unit, oy + 132 * unit);
+                canvas.drawPath(shackle, paint);
+                // Keyhole cutout.
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(bgColor);
+                canvas.drawCircle(ox + 100 * unit, oy + 150 * unit, 18 * unit, paint);
+                canvas.drawRoundRect(new RectF(ox + 92 * unit, oy + 160 * unit,
+                        ox + 108 * unit, oy + 190 * unit),
+                        8 * unit, 8 * unit, paint);
+            }
+        };
+        v.setContentDescription("指纹解锁");
+        return v;
+    }
+
+    private void showAppLock() {
+        pinEntry = "";
+        final boolean dark = nightMode;
+        final int fg = dark ? Color.WHITE : Color.rgb(28, 28, 30);
+        final int gray = dark ? Color.rgb(142, 142, 147) : Color.rgb(142, 142, 147);
+        final int blue = dark ? Color.rgb(10, 132, 255) : Color.rgb(0, 122, 255);
+        final int pillBg = dark ? Color.rgb(28, 28, 30) : Color.rgb(242, 242, 247);
+        FrameLayout lock = new FrameLayout(this);
+        lock.setBackgroundColor(dark ? Color.BLACK : Color.WHITE);
+        lock.setClickable(true);
+
+        // ---- Lock page (Apple style, padlock preview14) ----
+        LinearLayout bioCol = new LinearLayout(this);
+        bioCol.setOrientation(LinearLayout.VERTICAL);
+        bioCol.setGravity(Gravity.CENTER_HORIZONTAL);
+        View glyph = padlockGlyph(fg, dark ? Color.BLACK : Color.WHITE);
+        glyph.setClickable(true);
+        glyph.setOnClickListener(v -> tryBiometricUnlock());
+        pressFeedbackAlpha(glyph);
+        bioCol.addView(glyph, lp(dp(98), dp(104)));
+        bioCol.addView(spacer(38));
+        TextView name = text("生意账本", 28, true, fg);
+        name.setGravity(Gravity.CENTER);
+        bioCol.addView(name);
+        bioCol.addView(spacer(10));
+        TextView bioHint = text("使用指纹解锁", 15, false, gray);
+        bioHint.setGravity(Gravity.CENTER);
+        bioCol.addView(bioHint);
+        bioCol.addView(spacer(72));
+        TextView usePin = text("使用密码", 16, true, blue);
+        usePin.setGravity(Gravity.CENTER);
+        usePin.setBackground(ripple(rounded(pillBg, 25)));
+        usePin.setClickable(true);
+        usePin.setOnClickListener(v -> showLockPinPage());
+        pressFeedbackAlpha(usePin);
+        bioCol.addView(usePin, lp(dp(132), dp(50)));
+        FrameLayout.LayoutParams bioLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bioLp.gravity = Gravity.CENTER;
+        lock.addView(bioCol, bioLp);
+        lockBioPage = bioCol;
+
+        // ---- PIN page (Apple style) ----
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView pinTitle = text("输入密码", 24, true, fg);
+        pinTitle.setGravity(Gravity.CENTER);
+        col.addView(pinTitle);
+        col.addView(spacer(10));
+        lockHintView = text("请输入 PIN 解锁", 14, false, gray);
+        lockHintView.setGravity(Gravity.CENTER);
+        col.addView(lockHintView);
+        col.addView(spacer(24));
+        pinDotsBox = new LinearLayout(this);
+        pinDotsBox.setOrientation(LinearLayout.HORIZONTAL);
+        pinDotsBox.setGravity(Gravity.CENTER);
+        col.addView(pinDotsBox);
+        updatePinDots();
+        col.addView(spacer(36));
+        String[][] keys = {{"1","2","3"},{"4","5","6"},{"7","8","9"},{"","0","⌫"}};
+        for (String[] rowKeys : keys) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER);
+            for (String k : rowKeys) {
+                TextView key = text(k, "⌫".equals(k) ? 22 : 28, false, fg);
+                key.setGravity(Gravity.CENTER);
+                if (!k.isEmpty()) {
+                    if (!"⌫".equals(k))
+                        key.setBackground(ripple(rounded(pillBg, 38)));
+                    key.setClickable(true);
+                    key.setOnClickListener(v -> onPinKey(k));
+                    pressFeedbackAlpha(key);
+                }
+                row.addView(key, lpMargins(dp(76), dp(76), 12, 7, 12, 7));
+            }
+            col.addView(row);
+        }
+        if (biometricAvailable()) {
+            col.addView(spacer(28));
+            TextView useBio = text("使用指纹", 16, true, blue);
+            useBio.setGravity(Gravity.CENTER);
+            useBio.setBackground(ripple(rounded(pillBg, 25)));
+            useBio.setClickable(true);
+            useBio.setOnClickListener(v -> {
+                showLockBioPage();
+                tryBiometricUnlock();
+            });
+            pressFeedbackAlpha(useBio);
+            col.addView(useBio, lp(dp(132), dp(50)));
+        }
+        FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        colLp.gravity = Gravity.CENTER;
+        col.setVisibility(View.GONE);
+        lock.addView(col, colLp);
+        lockPinPage = col;
+
+        rootFrame.addView(lock, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        lockOverlay = lock;
+        if (biometricAvailable()) {
+            tryBiometricUnlock();
+        } else {
+            showLockPinPage();
+        }
+    }
+
+    private void updatePinDots() {
+        if (pinDotsBox == null) return;
+        pinDotsBox.removeAllViews();
+        int len = Math.max(4, prefs.getInt("pinLength", 4));
+        for (int i = 0; i < len; i++) {
+            View dot = new View(this);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            if (i < pinEntry.length()) {
+                g.setColor(nightMode ? Color.WHITE : Color.rgb(28, 28, 30));
+            } else {
+                g.setColor(Color.TRANSPARENT);
+                g.setStroke(Math.max(1, dp(1)),
+                        nightMode ? Color.rgb(99, 99, 102)
+                                  : Color.rgb(199, 199, 204));
+            }
+            dot.setBackground(g);
+            pinDotsBox.addView(dot, lpMargins(dp(13), dp(13), 9, 0, 9, 0));
+        }
+    }
+
+    private void onPinKey(String k) {
+        long now = System.currentTimeMillis();
+        if (now < pinLockoutUntil) {
+            long secs = (pinLockoutUntil - now + 999) / 1000;
+            if (lockHintView != null)
+                lockHintView.setText("尝试次数过多，请 " + secs + " 秒后再试");
+            return;
+        }
+        int len = Math.max(4, prefs.getInt("pinLength", 4));
+        if ("⌫".equals(k)) {
+            if (!pinEntry.isEmpty()) pinEntry = pinEntry.substring(0, pinEntry.length() - 1);
+        } else if (pinEntry.length() < len) {
+            pinEntry += k;
+        }
+        updatePinDots();
+        if (pinEntry.length() == len) {
+            if (verifyPin(pinEntry)) {
+                pinAttempts = 0;
+                dismissAppLock();
+            } else {
+                pinAttempts++;
+                pinEntry = "";
+                if (pinDotsBox != null) {
+                    pinDotsBox.animate().translationX(dp(10)).setDuration(50)
+                            .withEndAction(() -> pinDotsBox.animate().translationX(-dp(10))
+                                    .setDuration(50)
+                                    .withEndAction(() -> pinDotsBox.animate()
+                                            .translationX(0).setDuration(50).start())
+                                    .start()).start();
+                }
+                if (pinAttempts >= 5) {
+                    pinAttempts = 0;
+                    pinLockoutUntil = System.currentTimeMillis() + 30000;
+                    if (lockHintView != null)
+                        lockHintView.setText("尝试次数过多，请 30 秒后再试");
+                } else if (lockHintView != null) {
+                    lockHintView.setText("PIN 不正确，请重试");
+                }
+                updatePinDots();
+            }
+        }
+    }
+
+    private void dismissAppLock() {
+        if (biometricCancel != null) { biometricCancel.cancel(); biometricCancel = null; }
+        if (lockOverlay == null) return;
+        final View lock = lockOverlay;
+        lockOverlay = null;
+        lockBioPage = null;
+        lockPinPage = null;
+        pinEntry = "";
+        lock.animate().alpha(0f).setDuration(240).setInterpolator(EASE_OUT)
+                .withEndAction(() -> {
+                    ViewGroup parent = (ViewGroup) lock.getParent();
+                    if (parent != null) parent.removeView(lock);
+                }).start();
+    }
+
+    private void tryBiometricUnlock() {
+        if (!biometricAvailable()) { showLockPinPage(); return; }
+        try {
+            if (biometricCancel != null) biometricCancel.cancel();
+            biometricCancel = new CancellationSignal();
+            BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                    .setTitle("生意账本")
+                    .setNegativeButton("使用密码", getMainExecutor(),
+                            (dialog, which) -> showLockPinPage())
+                    .build();
+            prompt.authenticate(biometricCancel, getMainExecutor(),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(
+                                BiometricPrompt.AuthenticationResult result) {
+                            pinAttempts = 0;
+                            dismissAppLock();
+                        }
+                        @Override
+                        public void onAuthenticationError(int code, CharSequence msg) {
+                            // User cancelled: stay on fingerprint page.
+                            // Other errors (lockout, no hardware): PIN page.
+                            if (code != 10 /* ERROR_USER_CANCELED */
+                                    && code != 13 /* ERROR_NEGATIVE_BUTTON */
+                                    && code != 5 /* ERROR_CANCELED */) {
+                                showLockPinPage();
+                            }
+                        }
+                    });
+        } catch (Exception ignored) {
+            showLockPinPage();
+        }
+    }
+
+    private void promptSetPin(final Runnable onDone) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText pin1 = input("设置 4-6 位 PIN", "", true, true);
+        pin1.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        EditText pin2 = input("再次输入 PIN", "", true, true);
+        pin2.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        form.addView(pin1, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        form.addView(spacer(10));
+        form.addView(pin2, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        showGlassDialog("设置 PIN", form, "确定", accent(), d -> {
+            String a = pin1.getText().toString().trim();
+            String b = pin2.getText().toString().trim();
+            if (!a.matches("\\d{4,6}")) { toast("PIN 需为 4-6 位数字"); return; }
+            if (!a.equals(b)) { toast("两次输入不一致"); return; }
+            d.dismiss();
+            storePin(a);
+            if (onDone != null) onDone.run();
+        }, null, null, "取消");
+    }
+
+    private void promptVerifyPin(String title, final Runnable onOk) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText pin = input("输入当前 PIN", "", true, true);
+        pin.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        form.addView(pin, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        showGlassDialog(title, form, "确定", accent(), d -> {
+            if (!verifyPin(pin.getText().toString().trim())) {
+                toast("PIN 不正确");
+                return;
+            }
+            d.dismiss();
+            if (onOk != null) onOk.run();
+        }, null, null, "取消");
     }
 
     // ---------- Excel export / import ----------

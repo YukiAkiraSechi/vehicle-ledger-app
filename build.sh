@@ -18,7 +18,7 @@ mkdir -p build/classes build/dex
   --manifest AndroidManifest.xml \
   build/res.zip \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 43 --version-name 5.2
+  --version-code 46 --version-name 5.5
 cd build/dex && zip -q ../unsigned.apk classes.dex && cd ../..
 "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
 if [ ! -f vehicle-ledger.keystore ]; then
@@ -29,10 +29,10 @@ if [ ! -f vehicle-ledger.keystore ]; then
 fi
 "$BT/apksigner" sign --ks vehicle-ledger.keystore \
   --ks-pass pass:vehicleledger --key-pass pass:vehicleledger \
-  --out vehicle-ledger-v5.2.apk build/aligned.apk
-cp vehicle-ledger-v5.2.apk vehicle-ledger.apk
-"$BT/apksigner" verify --verbose vehicle-ledger-v5.2.apk
-"$BT/aapt2" dump badging vehicle-ledger-v5.2.apk > build/badging.txt
+  --out vehicle-ledger-v5.5.apk build/aligned.apk
+cp vehicle-ledger-v5.5.apk vehicle-ledger.apk
+"$BT/apksigner" verify --verbose vehicle-ledger-v5.5.apk
+"$BT/aapt2" dump badging vehicle-ledger-v5.5.apk > build/badging.txt
 head -5 build/badging.txt
-ls -lh vehicle-ledger-v5.2.apk
-sha256sum vehicle-ledger-v5.2.apk
+ls -lh vehicle-ledger-v5.5.apk
+sha256sum vehicle-ledger-v5.5.apk
