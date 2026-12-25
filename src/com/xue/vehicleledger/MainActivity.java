@@ -119,7 +119,7 @@ public class MainActivity extends Activity {
     private LinearLayout listBox;
     private TextView grandTotalView, grandTotalUnitView, breakdownView, profitView, occupiedView, soldView, countPill;
     private TextView theoryProfitView, actualProfitView, diffView, livingHintView;
-    private TextView balanceWechat, balanceAlipay, balanceBank, statusView;
+    private TextView balanceWechat, balanceAlipay, balanceBank, totalBalanceView, statusView;
     private EditText ownerInput, repoInput, tokenInput;
     // Auto sync state
     private boolean autoSyncEnabled = true;
@@ -684,6 +684,7 @@ public class MainActivity extends Activity {
             JSONObject b = new JSONObject();
             b.put("wechat", 0); b.put("alipay", 0); b.put("bank", 0);
             ledger.put("balances", b);
+            ledger.put("totalBalance", 0);
             ledger.put("vehicles", new JSONArray());
             ledger.put("livingEntries", new JSONArray());
             return ledger;
@@ -729,6 +730,7 @@ public class MainActivity extends Activity {
                     ? d.optJSONObject("balances") : new JSONObject());
             ledger.put("vehicles", d.optJSONArray("vehicles") != null
                     ? d.optJSONArray("vehicles") : new JSONArray());
+            if (d.has("totalBalance")) ledger.put("totalBalance", d.opt("totalBalance"));
             ledgers = new JSONArray();
             ledgers.put(ledger);
             d.put("ledgers", ledgers);
@@ -736,6 +738,7 @@ public class MainActivity extends Activity {
         }
         d.remove("balances");
         d.remove("vehicles");
+        d.remove("totalBalance");
         String currentId = d.optString("currentLedgerId", "");
         boolean currentValid = false;
         for (int i = 0; i < ledgers.length(); i++) {
@@ -751,6 +754,14 @@ public class MainActivity extends Activity {
             if (!b.has("wechat")) b.put("wechat", 0);
             if (!b.has("alipay")) b.put("alipay", 0);
             if (!b.has("bank")) b.put("bank", 0);
+            // 总余额 pool (v5.8): money available for records, deducted/
+            // added automatically. Old data migrates to the sum of the
+            // three accounts so the grand total is unchanged.
+            Object tb = ledger.opt("totalBalance");
+            if (!(tb instanceof Number)
+                    || Double.isNaN(((Number) tb).doubleValue())
+                    || Double.isInfinite(((Number) tb).doubleValue()))
+                ledger.put("totalBalance", accountSum(ledger));
             if (ledger.optJSONArray("vehicles") == null)
                 ledger.put("vehicles", new JSONArray());
             // Living-expense reconciliation (optional in old data).
@@ -844,6 +855,46 @@ public class MainActivity extends Activity {
     private JSONObject balances() {
         JSONObject b = currentLedger().optJSONObject("balances");
         return b != null ? b : new JSONObject();
+    }
+
+    private static double accountSum(JSONObject ledger) {
+        JSONObject b = ledger == null ? null : ledger.optJSONObject("balances");
+        return b == null ? 0 : b.optDouble("wechat", 0)
+                + b.optDouble("alipay", 0) + b.optDouble("bank", 0);
+    }
+
+    /** 总余额 pool for a ledger; falls back to the three-account sum
+        for data that predates the field. */
+    private static double totalBalance(JSONObject ledger) {
+        if (ledger == null) return 0;
+        Object tb = ledger.opt("totalBalance");
+        if (tb instanceof Number) {
+            double v = ((Number) tb).doubleValue();
+            if (!Double.isNaN(v) && !Double.isInfinite(v)) return v;
+        }
+        return accountSum(ledger);
+    }
+
+    private void adjustTotalBalance(double delta) {
+        if (delta == 0) return;
+        try {
+            JSONObject ledger = currentLedger();
+            ledger.put("totalBalance", round2(totalBalance(ledger) + delta));
+        } catch (Exception ignored) { }
+    }
+
+    /** Net cash effect of one record on the 总余额 pool, as if the
+        record happened now: buying/lending deducts, selling/
+        collecting adds back. Editing applies the delta between the
+        old and new effect; deleting reverses it. */
+    private static double poolEffect(JSONObject v) {
+        if (v == null) return 0;
+        double received = hasSale(v) ? v.optDouble("sale", 0) : 0;
+        if (isLoan(v)) return received - v.optDouble("purchase", 0);
+        if (isReceivable(v))
+            return received - (hasCost(v) ? v.optDouble("cost", 0) : 0);
+        return received - v.optDouble("purchase", 0)
+                - v.optDouble("refurb", 0);
     }
 
     // ---------- Liquid Glass design helpers ----------
@@ -1813,7 +1864,7 @@ public class MainActivity extends Activity {
         hero.addView(spacer(6));
         // Composition line: balance total + unsold vehicle amount = grand total.
         // Sold vehicles are not added again (proceeds already in balances).
-        breakdownView = fitNumber(text("余额总计 ¥0 ＋ 车辆金额（在售） ¥0", 13, false, secondary()), 13, 10);
+        breakdownView = fitNumber(text("总余额 ¥0 ＋ 车辆金额（在售＋应收） ¥0", 13, false, secondary()), 13, 10);
         hero.addView(breakdownView);
         hero.addView(spacer(16));
         hero.addView(hairline());
@@ -1826,6 +1877,36 @@ public class MainActivity extends Activity {
         balRow.addView(vDivider());
         balanceBank = balanceCell(balRow, "银行卡", PURPLE, "bank");
         hero.addView(balRow);
+        hero.addView(hairline());
+        // 总余额 pool under the three accounts: every record deducts/
+        // adds here (the user may not know which account paid).
+        LinearLayout totalBalRow = new LinearLayout(this);
+        totalBalRow.setOrientation(LinearLayout.HORIZONTAL);
+        totalBalRow.setGravity(Gravity.CENTER_VERTICAL);
+        totalBalRow.setMinimumHeight(dp(56));
+        totalBalRow.setPadding(dp(4), dp(8), dp(4), dp(8));
+        totalBalRow.setBackground(ripple(rounded(Color.TRANSPARENT, 18)));
+        totalBalRow.setClickable(true);
+        totalBalRow.setContentDescription("总余额，点按修改");
+        totalBalRow.setOnClickListener(v -> editTotalBalance());
+        pressFeedback(totalBalRow);
+        LinearLayout totalBalTexts = new LinearLayout(this);
+        totalBalTexts.setOrientation(LinearLayout.VERTICAL);
+        totalBalTexts.addView(text("总余额", 15, true, label()));
+        totalBalTexts.addView(text("记账自动从这里扣 / 加 · 点按可改", 12, false, secondary()));
+        totalBalRow.addView(totalBalTexts, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) totalBalTexts.getLayoutParams()).weight = 1f;
+        totalBalanceView = fitNumber(text("¥0", 19, true, label()), 19, 12);
+        totalBalanceView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        // fitNumber defaults to MATCH_PARENT width, which in this
+        // horizontal row squeezed the label column to zero and
+        // stretched the card; wrap content instead.
+        totalBalRow.addView(totalBalanceView, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView totalBalChev = text("›", 22, false, tertiary());
+        totalBalChev.setGravity(Gravity.CENTER);
+        totalBalRow.addView(totalBalChev, lpMargins(dp(28), dp(40), 4, 0, 0, 0));
+        hero.addView(totalBalRow);
         summaryRoot.addView(hero);
         summaryRoot.addView(spacer(14));
 
@@ -2309,21 +2390,21 @@ public class MainActivity extends Activity {
         return v.optDouble("sale", 0) - purchase - v.optDouble("refurb", 0);
     }
 
-    /** {balanceTotal, vehicleAmount, grandTotal, cumulativeProfit, soldCount} */
+    /** {totalBalance, vehicleAmount, grandTotal, cumulativeProfit, soldCount}
+        总计 = 总余额 pool + 车辆金额（在售＋应收） + 借款未收. The three
+        accounts are NOT added separately (that would double count). */
     private double[] ledgerTotals(JSONObject ledger) {
-        JSONObject b = ledger.optJSONObject("balances");
-        double balanceTotal = b == null ? 0
-                : b.optDouble("wechat", 0) + b.optDouble("alipay", 0)
-                        + b.optDouble("bank", 0);
-        double vehicleAmount = 0, profit = 0;
+        double balanceTotal = totalBalance(ledger);
+        double vehicleAmount = 0, loanAmount = 0, profit = 0;
         int sold = 0;
         for (JSONObject v : ledgerVehicles(ledger)) {
-            vehicleAmount += tiedAmount(v);
+            if (isLoan(v)) loanAmount += tiedAmount(v);
+            else vehicleAmount += tiedAmount(v);
             profit += entryProfit(v);
             if (!isLoan(v) && !isReceivable(v) && hasSale(v)) sold++;
         }
         return new double[]{balanceTotal, vehicleAmount,
-                balanceTotal + vehicleAmount, profit, sold};
+                balanceTotal + vehicleAmount + loanAmount, profit, sold};
     }
 
     private JSONArray livingEntries(JSONObject ledger) {
@@ -2384,8 +2465,8 @@ public class MainActivity extends Activity {
         setTextIfChanged(balanceWechat, money(b.optDouble("wechat", 0)));
         setTextIfChanged(balanceAlipay, money(b.optDouble("alipay", 0)));
         setTextIfChanged(balanceBank, money(b.optDouble("bank", 0)));
-        double balanceTotal = b.optDouble("wechat", 0) + b.optDouble("alipay", 0)
-                + b.optDouble("bank", 0);
+        double balanceTotal = totalBalance(currentLedger());
+        setTextIfChanged(totalBalanceView, money(balanceTotal));
 
         List<JSONObject> vs = new ArrayList<>();
         JSONArray arr = vehicles();
@@ -2402,7 +2483,7 @@ public class MainActivity extends Activity {
             if (isReceivable(v)) {
                 receivableOut += tiedAmount(v);
                 if (!receivableSettled(v)) receivableOpen++;
-            } else occupied += tiedAmount(v);
+            } else if (!isLoan(v)) occupied += tiedAmount(v);
             profit += entryProfit(v);
             if (!isLoan(v) && !isReceivable(v) && hasSale(v)) {
                 sold++;
@@ -2419,14 +2500,15 @@ public class MainActivity extends Activity {
         }
         setTextIfChanged(profitView, (profit > 0 ? "+" : "") + money(profit));
         profitView.setTextColor(profit < 0 ? RED : GREEN_DARK);
-        setTextIfChanged(occupiedView, money(occupied));
-        // Grand total = balance total + vehicle amount (unsold purchase+refurb).
-        double grandTotal = balanceTotal + occupied + receivableOut;
+        // 车辆金额 = 在售 + 应收未收；借款未收单独计入总计.
+        double vehicleAmount = occupied + receivableOut;
+        setTextIfChanged(occupiedView, money(vehicleAmount));
+        double grandTotal = balanceTotal + vehicleAmount + loanOut;
         setTextIfChanged(grandTotalView, money(grandTotal));
         setTextIfChanged(grandTotalUnitView, magnitudeUnit(grandTotal));
-        setTextIfChanged(breakdownView, "余额总计 " + money(balanceTotal)
-                + " ＋ 车辆金额（在售） " + money(occupied)
-                + (receivableOut > 0 ? " ＋ 应收 " + money(receivableOut) : ""));
+        setTextIfChanged(breakdownView, "总余额 " + money(balanceTotal)
+                + " ＋ 车辆金额（在售＋应收） " + money(vehicleAmount)
+                + (loanOut > 0 ? " ＋ 借款 " + money(loanOut) : ""));
         setTextIfChanged(soldView, sold + " 台");
         setTextIfChanged(countPill, "共 " + vs.size() + " 条");
 
@@ -2459,7 +2541,7 @@ public class MainActivity extends Activity {
             setTextIfChanged(diffView, "—");
             diffView.setTextColor(secondary());
             setTextIfChanged(livingHintView,
-                    "尚未对账。先把三个余额改成实际数字、车辆买卖录完，"
+                    "尚未对账。先把三个余额改成实际数字（总余额会自动对齐）、车辆买卖录完，"
                             + "点「对账」设一个起点；也可以点「实际收益」手动填写，"
                             + "差额会按理论收益 − 实际收益自动算出。");
         } else {
@@ -3198,12 +3280,46 @@ public class MainActivity extends Activity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.addView(fieldLabel(label + "余额（元）"));
+        TextView note = text("保存后，总余额会按微信＋支付宝＋银行卡重新对齐。",
+                13, false, secondary());
+        note.setLineSpacing(dp(3), 1f);
         final EditText e = input(label + "余额（元）", trimNum(balances().optDouble(key, 0)), true, false);
         e.setTextSize(20);
         form.addView(e, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        form.addView(spacer(8));
+        form.addView(note);
         showGlassDialog("修改" + label + "余额", form, "保存", accent(), d -> {
             try {
                 balances().put(key, parseMoney(e.getText().toString()));
+                // Realign the pool to the three real accounts.
+                currentLedger().put("totalBalance",
+                        round2(accountSum(currentLedger())));
+                saveLocal(true);
+                refresh();
+                if (currentPage == 1) showPage(1);
+                d.dismiss();
+            } catch (Exception ex) { toast("金额格式不正确"); }
+        }, null, null, "取消");
+    }
+
+    private void editTotalBalance() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.addView(fieldLabel("总余额（元）"));
+        final EditText e = input("总余额（元）",
+                trimNum(totalBalance(currentLedger())), true, false);
+        e.setTextSize(20);
+        form.addView(e, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        form.addView(spacer(8));
+        TextView note = text("每次记账自动从总余额里扣 / 加，不用管是哪个账户出的钱。"
+                + "手动改这里会覆盖当前总余额；之后修改任意一个账户余额，"
+                + "总余额会重新按三个账户之和对齐。", 13, false, secondary());
+        note.setLineSpacing(dp(3), 1f);
+        form.addView(note);
+        showGlassDialog("修改总余额", form, "保存", accent(), d -> {
+            try {
+                currentLedger().put("totalBalance",
+                        parseMoney(e.getText().toString()));
                 saveLocal(true);
                 refresh();
                 if (currentPage == 1) showPage(1);
@@ -3224,6 +3340,13 @@ public class MainActivity extends Activity {
     }
 
     private void showVehicleDialog(final JSONObject existing) {
+        // Snapshot for 总余额 delta: editing adjusts the pool by the
+        // change in cash effect, never re-deducts the whole record.
+        final JSONObject existingSnapshot;
+        try {
+            existingSnapshot = existing == null ? null
+                    : new JSONObject(existing.toString());
+        } catch (Exception e) { throw new RuntimeException(e); }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         String today = new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(new Date());
@@ -3366,6 +3489,8 @@ public class MainActivity extends Activity {
                 if (saleText.isEmpty()) v.put("sale", JSONObject.NULL);
                 else v.put("sale", parseMoney(saleText));
                 if (existing == null) vehicles().put(v);
+                adjustTotalBalance(round2(poolEffect(v)
+                        - poolEffect(existingSnapshot)));
                 saveLocal(true);
                 refresh();
                 toast("已保存到本机");
@@ -3391,6 +3516,7 @@ public class MainActivity extends Activity {
                 if (v != null && v != target) next.put(v);
             }
             try { currentLedger().put("vehicles", next); } catch (Exception ignored) {}
+            adjustTotalBalance(round2(-poolEffect(target)));
             saveLocal(true);
             d.dismiss();
             // iOS-style removal: the row fades and collapses while the
@@ -3575,8 +3701,8 @@ public class MainActivity extends Activity {
     }
 
     /** Reconcile: 差额 = 上次总计 + 期间利润 − 当前总计.
-        Buying a car moves money balance->vehicle amount (total unchanged);
-        selling adds profit to total once balances are updated. Whatever
+        Buying a car deducts 总余额 and adds vehicle amount (total
+        unchanged); selling adds the sale price back to 总余额. Whatever
         the profit cannot explain is the period difference. */
     private void showReconcileDialog() {
         final JSONObject ledger = currentLedger();
@@ -3590,8 +3716,8 @@ public class MainActivity extends Activity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         final boolean hasManualActual = manualActualProfit(ledger) != null;
-        TextView intro = text("请先把微信 / 支付宝 / 银行卡余额改成实际数字，"
-                + "车辆买卖也都录完，再确认对账。"
+        TextView intro = text("请先把微信 / 支付宝 / 银行卡余额改成实际数字"
+                + "（总余额会自动对齐），车辆买卖也都录完，再确认对账。"
                 + (hasManualActual
                         ? "确认对账后，手动填写的实际收益会被清除，"
                                 + "改回按对账差额自动计算。"
@@ -3600,8 +3726,11 @@ public class MainActivity extends Activity {
         form.addView(intro);
         form.addView(spacer(10));
         form.addView(reconcileRow("当前总计", money(currentTotal), true, label()));
-        form.addView(reconcileRow("余额总计", money(balanceTotal), false, secondary()));
-        form.addView(reconcileRow("车辆金额（在售）", money(vehicleAmount), false, secondary()));
+        form.addView(reconcileRow("总余额", money(balanceTotal), false, secondary()));
+        form.addView(reconcileRow("车辆金额（在售＋应收）", money(vehicleAmount), false, secondary()));
+        double loanAmount = round2(currentTotal - balanceTotal - vehicleAmount);
+        if (loanAmount > 0)
+            form.addView(reconcileRow("借款（未收）", money(loanAmount), false, secondary()));
 
         final EditText noteInput;
         final double difference;
@@ -3635,7 +3764,7 @@ public class MainActivity extends Activity {
             TextView formula = text("差额 = 上次总计 + 期间利润 − 当前总计。"
                     + (difference < 0
                             ? "差额为负，说明这段时间总计涨得比利润还多。"
-                            : "买车只是把余额变成车辆金额，不会产生差额。"),
+                            : "买车只是把总余额变成车辆金额，不会产生差额。"),
                     13, false, tertiary());
             formula.setLineSpacing(dp(3), 1f);
             form.addView(formula);
@@ -4970,7 +5099,7 @@ public class MainActivity extends Activity {
         LinearLayout balCard = pageCard();
         balCard.addView(text("账户余额 · " + currentLedgerName(), 19, true, label()));
         balCard.addView(spacer(4));
-        balCard.addView(text("点按任意一行修改余额", 13, false, secondary()));
+        balCard.addView(text("点按任意一行修改余额；保存后总余额按三个账户重新对齐", 13, false, secondary()));
         String[][] balRows = {{"微信", "wechat"}, {"支付宝", "alipay"}, {"银行卡", "bank"}};
         int[] balDots = {Color.rgb(52, 199, 89), Color.rgb(90, 140, 255), Color.rgb(255, 159, 10)};
         for (int i = 0; i < balRows.length; i++) {
@@ -5003,6 +5132,31 @@ public class MainActivity extends Activity {
             row.addView(chev, lpMargins(dp(28), dp(40), 4, 0, 0, 0));
             balCard.addView(row);
         }
+        balCard.addView(hairline());
+        LinearLayout totalRow = new LinearLayout(this);
+        totalRow.setOrientation(LinearLayout.HORIZONTAL);
+        totalRow.setGravity(Gravity.CENTER_VERTICAL);
+        totalRow.setMinimumHeight(dp(56));
+        totalRow.setPadding(dp(4), dp(6), dp(4), dp(6));
+        totalRow.setBackground(ripple(rounded(Color.TRANSPARENT, 16)));
+        totalRow.setClickable(true);
+        totalRow.setContentDescription("修改总余额");
+        totalRow.setOnClickListener(v -> editTotalBalance());
+        pressFeedback(totalRow);
+        LinearLayout totalTexts = new LinearLayout(this);
+        totalTexts.setOrientation(LinearLayout.VERTICAL);
+        totalTexts.addView(text("总余额", 16, true, label()));
+        totalTexts.addView(text("记账自动从这里扣 / 加", 12, false, secondary()));
+        totalRow.addView(totalTexts, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) totalTexts.getLayoutParams()).weight = 1f;
+        TextView totalAmt = fitNumber(text(money(totalBalance(currentLedger())), 16, true, label()), 16, 11);
+        totalAmt.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        totalRow.addView(totalAmt, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView totalChev = text("›", 22, false, tertiary());
+        totalChev.setGravity(Gravity.CENTER);
+        totalRow.addView(totalChev, lpMargins(dp(28), dp(40), 4, 0, 0, 0));
+        balCard.addView(totalRow);
         root.addView(balCard);
 
         LinearLayout account = pageCard();
@@ -5704,8 +5858,8 @@ public class MainActivity extends Activity {
         List<ExcelIO.Sheet> sheets = new ArrayList<>();
         ExcelIO.Sheet summary = new ExcelIO.Sheet("余额汇总");
         summary.widths = new double[]{22, 15, 15, 15, 15, 17, 15, 15, 15, 12};
-        summary.row("账本", "微信", "支付宝", "银行卡", "余额总计",
-                "车辆金额（在售）", "应收（未收）", "总计", "累计利润", "已售台数");
+        summary.row("账本", "微信", "支付宝", "银行卡", "总余额",
+                "车辆金额（在售＋应收）", "借款（未收）", "总计", "累计利润", "已售台数");
         JSONArray arr = ledgers();
         for (int i = 0; i < arr.length(); i++) {
             JSONObject ledger = arr.optJSONObject(i);
@@ -5744,18 +5898,18 @@ public class MainActivity extends Activity {
             double wechat = b == null ? 0 : b.optDouble("wechat", 0);
             double alipay = b == null ? 0 : b.optDouble("alipay", 0);
             double bank = b == null ? 0 : b.optDouble("bank", 0);
-            double balanceTotal = wechat + alipay + bank;
-            double vehicleAmount = 0, receivableAmount = 0, profit = 0;
+            double balanceTotal = totalBalance(ledger);
+            double vehicleAmount = 0, loanAmount = 0, profit = 0;
             int soldCount = 0;
             for (JSONObject v : ledgerVehicles(ledger)) {
-                if (isReceivable(v)) receivableAmount += tiedAmount(v);
+                if (isLoan(v)) loanAmount += tiedAmount(v);
                 else vehicleAmount += tiedAmount(v);
                 profit += entryProfit(v);
                 if (!isLoan(v) && !isReceivable(v) && hasSale(v)) soldCount++;
             }
             summary.row(name, wechat, alipay, bank, balanceTotal,
-                    vehicleAmount, receivableAmount,
-                    balanceTotal + vehicleAmount + receivableAmount, profit,
+                    vehicleAmount, loanAmount,
+                    balanceTotal + vehicleAmount + loanAmount, profit,
                     (double) soldCount);
         }
         sheets.add(summary);
@@ -5835,7 +5989,7 @@ public class MainActivity extends Activity {
         Double manualActual; // 手动实际收益 from 对账信息， or null
         boolean hasReconcileInfo; // 对账信息 row found for this ledger
         int sheetCount, skipped, sold, unsold, loans, receivables;
-        double[] balances; // wechat, alipay, bank from 余额汇总， or null
+        double[] balances; // wechat, alipay, bank, totalBalance(or NaN) from 余额汇总， or null
     }
 
     private void importExcelFrom(final Uri uri) {
@@ -5952,13 +6106,14 @@ public class MainActivity extends Activity {
 
     private double[] parseBalancesSheet(ExcelIO.ParsedSheet sheet) {
         int headerRow = -1;
-        int ledgerCol = -1, wechatCol = -1, alipayCol = -1, bankCol = -1;
+        int ledgerCol = -1, wechatCol = -1, alipayCol = -1, bankCol = -1, totalCol = -1;
         for (int r = 0; r < Math.min(sheet.rows.size(), 10); r++) {
             List<String> row = sheet.rows.get(r);
             int w = findCol(row, "微信"), a = findCol(row, "支付宝"), b = findCol(row, "银行卡");
             if (w >= 0 && a >= 0 && b >= 0) {
                 headerRow = r;
                 ledgerCol = findCol(row, "账本");
+                totalCol = findCol(row, "总余额", "余额总计");
                 wechatCol = w; alipayCol = a; bankCol = b;
                 break;
             }
@@ -5969,10 +6124,13 @@ public class MainActivity extends Activity {
         for (int r = headerRow + 1; r < sheet.rows.size(); r++) {
             List<String> row = sheet.rows.get(r);
             if (isRowBlank(row)) continue;
+            Double total = totalCol >= 0
+                    ? parseMoneyOrNull(cell(row, totalCol)) : null;
             double[] values = new double[]{
                     moneyOrZero(cell(row, wechatCol)),
                     moneyOrZero(cell(row, alipayCol)),
-                    moneyOrZero(cell(row, bankCol))};
+                    moneyOrZero(cell(row, bankCol)),
+                    total != null ? total.doubleValue() : Double.NaN};
             dataRows++;
             only = values;
             if (ledgerCol >= 0
@@ -6116,7 +6274,8 @@ public class MainActivity extends Activity {
 
     private boolean isSummaryLabel(String s) {
         return s.equals("合计") || s.equals("总计") || s.equals("余额")
-                || s.equals("余额总计") || s.startsWith("车辆金额");
+                || s.equals("余额总计") || s.equals("总余额")
+                || s.startsWith("车辆金额");
     }
 
     private double moneyOrZero(String s) {
@@ -6179,6 +6338,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static double importTotalBalance(ImportResult parsed) {
+        if (parsed.balances != null && parsed.balances.length > 3
+                && !Double.isNaN(parsed.balances[3]))
+            return parsed.balances[3];
+        return parsed.balances == null ? 0
+                : parsed.balances[0] + parsed.balances[1] + parsed.balances[2];
+    }
+
     private void showImportPreview(String fileName, final ImportResult parsed) {
         int count = parsed.vehicles.length();
         if (count == 0 && parsed.balances == null
@@ -6203,7 +6370,8 @@ public class MainActivity extends Activity {
         if (parsed.balances != null)
             msg.append("\n同时将更新余额：微信 ").append(money(parsed.balances[0]))
                .append(" · 支付宝 ").append(money(parsed.balances[1]))
-               .append(" · 银行卡 ").append(money(parsed.balances[2]));
+               .append(" · 银行卡 ").append(money(parsed.balances[2]))
+               .append(" · 总余额 ").append(money(importTotalBalance(parsed)));
         if (parsed.livingEntries.length() > 0)
             msg.append("\n同时将导入 ").append(parsed.livingEntries.length())
                .append(" 条差额记录（追加保留现有，覆盖则替换）。");
@@ -6247,6 +6415,11 @@ public class MainActivity extends Activity {
                 b.put("alipay", parsed.balances[1]);
                 b.put("bank", parsed.balances[2]);
                 currentLedger().put("balances", b);
+                // Imported records never auto-deduct (historical); the
+                // pool comes from the sheet, or the account sum for
+                // old-format files without a 总余额 column.
+                currentLedger().put("totalBalance",
+                        round2(importTotalBalance(parsed)));
             }
             if (parsed.livingEntries.length() > 0) {
                 if (replace) {
@@ -6343,21 +6516,22 @@ public class MainActivity extends Activity {
             row.addView(top);
             row.addView(spacer(4));
 
-            JSONObject b = ledger.optJSONObject("balances");
-            double balanceTotal = b == null ? 0
-                    : b.optDouble("wechat", 0) + b.optDouble("alipay", 0)
-                            + b.optDouble("bank", 0);
+            double balanceTotal = totalBalance(ledger);
             JSONArray ledgerVehicles = ledger.optJSONArray("vehicles");
             int count = ledgerVehicles == null ? 0 : ledgerVehicles.length();
-            double vehicleAmount = 0;
+            double vehicleAmount = 0, loanAmount = 0;
             for (int j = 0; j < count; j++) {
                 JSONObject v = ledgerVehicles.optJSONObject(j);
-                if (v != null) vehicleAmount += tiedAmount(v);
+                if (v == null) continue;
+                if (isLoan(v)) loanAmount += tiedAmount(v);
+                else vehicleAmount += tiedAmount(v);
             }
             row.addView(fitNumber(text(count + " 条 · 总计 "
-                    + money(balanceTotal + vehicleAmount)
-                    + "（余额 " + money(balanceTotal)
-                    + " ＋ 车辆 " + money(vehicleAmount) + "）",
+                    + money(balanceTotal + vehicleAmount + loanAmount)
+                    + "（总余额 " + money(balanceTotal)
+                    + " ＋ 车辆 " + money(vehicleAmount)
+                    + (loanAmount > 0 ? " ＋ 借款 " + money(loanAmount) : "")
+                    + "）",
                     13, false, secondary()), 13, 10));
             row.addView(spacer(10));
 
@@ -6384,7 +6558,7 @@ public class MainActivity extends Activity {
         add.setBackground(ripple(glassAccent(999)));
         root.addView(add, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
         root.addView(spacer(14));
-        TextView note = text("切换账本后，主页的车辆、利润和三个账户余额都会随之切换。"
+        TextView note = text("切换账本后，主页的车辆、利润、三个账户余额和总余额都会随之切换。"
                 + "所有账本一起保存在本机，并随 GitHub 同步到私有仓库。",
                 13, false, secondary());
         note.setLineSpacing(dp(4), 1f);
